@@ -1,4 +1,12 @@
 import type { HealthStatus, User } from '../types/auth';
+import type {
+  ChatMessage,
+  ChatSession,
+  MemoryItem,
+  StreamChatOptions,
+  StreamDonePayload,
+  StreamMetaPayload,
+} from '../types/chat';
 
 export class ApiRequestError extends Error {
   status: number;
@@ -35,28 +43,39 @@ async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   if (!res.ok) {
-    const rawMsg =
-      typeof payload === 'object' &&
-      payload !== null &&
-      'error' in payload &&
-      typeof (payload as { error?: { message?: unknown } }).error?.message === 'string'
-        ? (payload as { error: { message: string } }).error.message
-        : `HTTP ${res.status}`;
-
+    const rawMsg = extractRawErrorMessage(payload, res.status);
     throw new ApiRequestError(translateApiError(rawMsg, res.status, retryAfterSeconds), res.status, retryAfterSeconds);
   }
 
   return payload as T;
 }
 
+function extractRawErrorMessage(payload: unknown, status: number): string {
+  if (
+    typeof payload === 'object' &&
+    payload !== null &&
+    'error' in payload &&
+    typeof (payload as { error?: { message?: unknown } }).error?.message === 'string'
+  ) {
+    return (payload as { error: { message: string } }).error.message;
+  }
+  return `HTTP ${status}`;
+}
+
 function translateApiError(raw: string, status: number, retryAfter?: number): string {
   if (status === 429) {
+    if (raw.includes('maximum 3 concurrent') || raw.includes('concurrent chat')) {
+      return 'Aynı anda en fazla 3 aktif soru sorabilirsiniz. Lütfen devam eden yanıtların bitmesini bekleyin.';
+    }
     if (retryAfter && retryAfter > 0) {
       return `Çok fazla deneme yapıldı. Lütfen ${retryAfter} saniye bekleyip tekrar deneyin.`;
     }
     return 'Çok fazla istek gönderildi. Lütfen kısa bir süre bekleyin.';
   }
   if (status === 401) {
+    if (raw.includes('invalid or expired session') || raw.includes('authentication required')) {
+      return 'Oturum süreniz doldu. Lütfen tekrar giriş yapın.';
+    }
     return 'Kullanıcı adı veya parola hatalı.';
   }
   if (status === 409) {
@@ -79,6 +98,8 @@ function translateApiError(raw: string, status: number, retryAfter?: number): st
   }
   return raw;
 }
+
+// --- Auth & Health Endpoints ---
 
 export async function fetchHealth(): Promise<HealthStatus> {
   return requestJSON<HealthStatus>('/api/health');
@@ -120,4 +141,163 @@ export async function logoutUser(): Promise<void> {
   await requestJSON<{ status: string }>('/api/auth/logout', {
     method: 'POST',
   });
+}
+
+// --- User-Scoped Chat Sessions & Messages ---
+
+export async function fetchMySessions(limit = 50): Promise<ChatSession[]> {
+  const data = await requestJSON<{ count: number; sessions: ChatSession[] }>(`/api/sessions?limit=${limit}`);
+  return data.sessions ?? [];
+}
+
+export async function fetchSessionMessages(sessionId: string, limit = 200): Promise<ChatMessage[]> {
+  const data = await requestJSON<{ count: number; messages: ChatMessage[] }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=${limit}`,
+  );
+  return data.messages ?? [];
+}
+
+export async function deleteMySession(sessionId: string): Promise<void> {
+  await requestJSON<{ deleted: number }>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function deleteAllMySessions(): Promise<void> {
+  await requestJSON<{ deleted: number }>('/api/sessions', {
+    method: 'DELETE',
+  });
+}
+
+// --- User-Scoped Persistent Memories ---
+
+export async function fetchMyMemories(limit = 100): Promise<MemoryItem[]> {
+  const data = await requestJSON<{ count: number; memories: MemoryItem[] }>(`/api/memories?limit=${limit}`);
+  return data.memories ?? [];
+}
+
+export async function deleteMyMemory(memoryId: number): Promise<void> {
+  await requestJSON<{ deleted: number }>(`/api/memories/${memoryId}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function deleteAllMyMemories(): Promise<void> {
+  await requestJSON<{ deleted: number }>('/api/memories', {
+    method: 'DELETE',
+  });
+}
+
+// --- End-to-End SSE Chat Streaming (POST /api/chat/stream) ---
+
+export async function streamChatMessage(opts: StreamChatOptions): Promise<void> {
+  const body: Record<string, unknown> = {
+    message: opts.message,
+  };
+  if (opts.sessionId) {
+    body.session_id = opts.sessionId;
+  }
+  if (typeof opts.temperature === 'number') {
+    body.temperature = opts.temperature;
+  }
+  if (typeof opts.maxTokens === 'number') {
+    body.max_tokens = opts.maxTokens;
+  }
+
+  const res = await fetch('/api/chat/stream', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    },
+    credentials: 'include',
+    body: JSON.stringify(body),
+    signal: opts.signal,
+  });
+
+  if (!res.ok) {
+    const retryHeader = res.headers.get('Retry-After');
+    const retryAfterSeconds = retryHeader ? Number.parseInt(retryHeader, 10) : undefined;
+    let payload: unknown = null;
+    try {
+      payload = await res.json();
+    } catch {
+      payload = null;
+    }
+    const rawMsg = extractRawErrorMessage(payload, res.status);
+    throw new ApiRequestError(translateApiError(rawMsg, res.status, retryAfterSeconds), res.status, retryAfterSeconds);
+  }
+
+  if (!res.body) {
+    throw new Error('Tarayıcı canlı veri akışını (ReadableStream) desteklemiyor.');
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let currentEvent = '';
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (line === '') {
+      currentEvent = '';
+      return;
+    }
+    if (line.startsWith('event:')) {
+      currentEvent = line.slice(6).trim();
+      return;
+    }
+    if (!line.startsWith('data:')) {
+      return;
+    }
+
+    const jsonStr = line.slice(5).trim();
+    if (!jsonStr) return;
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(jsonStr) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    const evType = typeof parsed.type === 'string' ? parsed.type : currentEvent;
+    if (evType === 'meta') {
+      opts.onMeta?.(parsed as unknown as StreamMetaPayload);
+    } else if (evType === 'delta') {
+      if (typeof parsed.delta === 'string' && parsed.delta.length > 0) {
+        opts.onDelta?.(parsed.delta);
+      }
+    } else if (evType === 'done') {
+      opts.onDone?.(parsed as unknown as StreamDonePayload);
+    } else if (evType === 'error') {
+      const errMsg = typeof parsed.error === 'string' ? parsed.error : 'Canlı yanıt akışı kesildi.';
+      throw new Error(errMsg);
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      let newlineIdx = buffer.indexOf('\n');
+      while (newlineIdx !== -1) {
+        const line = buffer.slice(0, newlineIdx).replace(/\r$/, '');
+        buffer = buffer.slice(newlineIdx + 1);
+        processLine(line);
+        newlineIdx = buffer.indexOf('\n');
+      }
+    }
+
+    const remaining = (buffer + decoder.decode()).trim();
+    if (remaining) {
+      for (const line of remaining.split(/\r?\n/)) {
+        processLine(line);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
