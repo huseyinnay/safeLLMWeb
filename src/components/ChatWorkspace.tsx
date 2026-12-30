@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
   ApiRequestError,
+  adminSwitchModel,
   deleteAllMyMemories,
   deleteAllMySessions,
   deleteMyMemory,
   deleteMySession,
+  fetchModels,
   fetchMyMemories,
   fetchMySessions,
   fetchSessionMessages,
@@ -12,7 +14,9 @@ import {
 } from '../api/client';
 import type { User } from '../types/auth';
 import type { ChatMessage, ChatSession, MemoryItem } from '../types/chat';
+import type { ModelCatalog } from '../types/models';
 import { MessageContent } from './MessageContent';
+import { ModelSelector } from './ModelSelector';
 
 interface ChatWorkspaceProps {
   user: User;
@@ -74,6 +78,10 @@ export function ChatWorkspace({ user, onLogout, onSessionExpired, onOpenAdmin }:
   const [error, setError] = useState<string | null>(null);
   const [lastMemoriesUsed, setLastMemoriesUsed] = useState<number | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<number | null>(null);
+  const [modelCatalog, setModelCatalog] = useState<ModelCatalog | null>(null);
+
+  const isSwitchingModel =
+    modelCatalog?.engine_state === 'switching' || modelCatalog?.engine_state === 'starting';
 
   const abortRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -109,16 +117,58 @@ export function ChatWorkspace({ user, onLogout, onSessionExpired, onOpenAdmin }:
     }
   }, [handleApiError]);
 
+  const loadModels = useCallback(async () => {
+    try {
+      const cat = await fetchModels();
+      setModelCatalog(cat);
+    } catch {
+      // Model catalog endpoint optional if engine is restarting
+    }
+  }, []);
+
   useEffect(() => {
     void loadSessions();
     void loadMemories();
+    void loadModels();
     return () => {
       abortRef.current?.abort();
       if (extractTimerRef.current !== null) {
         window.clearTimeout(extractTimerRef.current);
       }
     };
-  }, [loadSessions, loadMemories]);
+  }, [loadSessions, loadMemories, loadModels]);
+
+  // Poll engine model status while a model swap is in progress so loading banner clears automatically.
+  useEffect(() => {
+    if (!isSwitchingModel) return;
+    const id = window.setInterval(() => {
+      void loadModels();
+    }, 1200);
+    return () => window.clearInterval(id);
+  }, [isSwitchingModel, loadModels]);
+
+  const handleSelectModel = async (filename: string) => {
+    if (streaming) {
+      abortRef.current?.abort();
+    }
+    setError(null);
+    setModelCatalog((prev) =>
+      prev
+        ? {
+            ...prev,
+            engine_state: 'switching',
+            target_model: filename,
+          }
+        : prev,
+    );
+    try {
+      await adminSwitchModel(filename);
+      void loadModels();
+    } catch (err) {
+      handleApiError(err, 'Model değiştirme isteği başlatılamadı.');
+      void loadModels();
+    }
+  };
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth' });
@@ -206,7 +256,7 @@ export function ChatWorkspace({ user, onLogout, onSessionExpired, onOpenAdmin }:
 
   const sendMessage = async (rawText: string) => {
     const text = rawText.trim();
-    if (!text || streaming) return;
+    if (!text || streaming || isSwitchingModel) return;
 
     setError(null);
     setInput('');
@@ -485,6 +535,12 @@ export function ChatWorkspace({ user, onLogout, onSessionExpired, onOpenAdmin }:
           </div>
 
           <div className="topbar-right">
+            <ModelSelector
+              catalog={modelCatalog}
+              isAdmin={user.role === 'admin'}
+              onSelectModel={(f) => void handleSelectModel(f)}
+            />
+
             {lastMemoriesUsed !== null && (
               <span className="telemetry-badge" title="Bu yanıtta pgvector benzerlik aramasıyla eşleşen kişisel hafıza sayısı">
                 pgvector: <strong>{lastMemoriesUsed}</strong> hafıza
@@ -581,6 +637,16 @@ export function ChatWorkspace({ user, onLogout, onSessionExpired, onOpenAdmin }:
 
         <footer className="composer-dock">
           <div className="composer-inner">
+            {isSwitchingModel && (
+              <div className="switching-banner" role="status">
+                <span className="model-spinner" aria-hidden="true" />
+                <span>
+                  Model değiştiriliyor: eski model kapatılıyor,{' '}
+                  <strong>{modelCatalog?.target_model || modelCatalog?.active_model}</strong> GPU/RAM&apos;e yükleniyor...
+                </span>
+              </div>
+            )}
+
             {error && (
               <div className="chat-error-strip" role="alert">
                 <span>{error}</span>
@@ -619,7 +685,7 @@ export function ChatWorkspace({ user, onLogout, onSessionExpired, onOpenAdmin }:
                   Durdur
                 </button>
               ) : (
-                <button type="submit" className="send-btn" disabled={!input.trim()}>
+                <button type="submit" className="send-btn" disabled={!input.trim() || isSwitchingModel}>
                   Gönder
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3">
                     <line x1="22" y1="2" x2="11" y2="13" />

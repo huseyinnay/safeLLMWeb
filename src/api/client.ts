@@ -7,6 +7,7 @@ import type {
   StreamDonePayload,
   StreamMetaPayload,
 } from '../types/chat';
+import type { ModelCatalog } from '../types/models';
 
 export class ApiRequestError extends Error {
   status: number;
@@ -185,6 +186,19 @@ export async function deleteMyMemory(memoryId: number): Promise<void> {
 export async function deleteAllMyMemories(): Promise<void> {
   await requestJSON<{ deleted: number }>('/api/memories', {
     method: 'DELETE',
+  });
+}
+
+// --- Model Catalog & Admin Hot Model Switching ---
+
+export async function fetchModels(): Promise<ModelCatalog> {
+  return requestJSON<ModelCatalog>('/api/models');
+}
+
+export async function adminSwitchModel(filename: string): Promise<ModelCatalog> {
+  return requestJSON<ModelCatalog>('/api/admin/models/switch', {
+    method: 'POST',
+    body: JSON.stringify({ model: filename }),
   });
 }
 
